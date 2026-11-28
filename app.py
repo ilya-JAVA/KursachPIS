@@ -309,30 +309,13 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
         info="Заменять ненормативные слова на *** и звуковой сигнал"
     )
 
-    generate_button = gr.Button(
-        "Создать субтитры",
-        variant="primary"
-    )
-
-    status = gr.Textbox(
-        label="Статус обработки",
-        interactive=False
-    )
-
-    video_output = gr.Video(
-        label="Видео с субтитрами"
-    )
-
-    srt_output = gr.File(
-        label="Скачать файл субтитров (SRT)"
-    )
-
     # Настройка языковых интервалов находится внизу интерфейса.
     with gr.Column(visible=False) as intervals_container:
 
         gr.Markdown("### Настройка языковых интервалов")
 
         add_interval_button = gr.Button("+ Добавить интервал")
+
 
         @gr.render(inputs=intervals_state)
         def render_intervals(intervals):
@@ -345,7 +328,7 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
                         label="Начало",
                         value=interval["start"],
                         placeholder="00:00:00",
-                        interactive = True
+                        interactive=True
                     )
 
                     end_input = gr.Textbox(
@@ -402,6 +385,24 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
         fn=add_interval,
         inputs=intervals_state,
         outputs=intervals_state
+    )
+
+    generate_button = gr.Button(
+        "Создать субтитры",
+        variant="primary"
+    )
+
+    status = gr.Textbox(
+        label="Статус обработки",
+        interactive=False
+    )
+
+    video_output = gr.Video(
+        label="Видео с субтитрами"
+    )
+
+    srt_output = gr.File(
+        label="Скачать файл субтитров (SRT)"
     )
 
     # Переключение между режимами.
