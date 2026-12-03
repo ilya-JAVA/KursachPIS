@@ -11,7 +11,7 @@ def translate_segments_by_intervals(
     source_language: str,
     intervals: list
 ) -> list:
-    """Переводит сегменты согласно языкам заданных временных интервалов."""
+    """Создаёт субтитры только в заданных временных интервалах."""
 
     translated_segments = []
 
@@ -27,11 +27,17 @@ def translate_segments_by_intervals(
             None
         )
 
+        # Не добавляем сегменты вне заданных интервалов.
         if matching_interval is None:
-            translated_segments.append(segment.copy())
             continue
 
         target_language = matching_interval["language"]
+
+        # Если язык интервала совпадает с языком оригинала,
+        # оставляем распознанный текст без перевода.
+        if target_language == source_language:
+            translated_segments.append(segment.copy())
+            continue
 
         translated_segment = translate_segments(
             segments=[segment],
