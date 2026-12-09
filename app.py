@@ -11,6 +11,9 @@ import requests
 from api import parse_timestamp
 
 API_URL = "http://127.0.0.1:8000/transcribe"
+PREPARE_API_URL = "http://127.0.0.1:8000/prepare"
+EXPORT_API_URL = "http://127.0.0.1:8000/export"
+PREVIEW_API_URL = "http://127.0.0.1:8000/preview"
 
 RESULTS_DIR = Path("output/gradio_results")
 
@@ -187,6 +190,347 @@ def generate_subtitles(
         shutil.rmtree(result_dir, ignore_errors=True)
         raise gr.Error(f"Ошибка обработки: {error}")
 
+def prepare_for_editor(
+    file_path,
+    model_name,
+    target_language,
+    censor_profanity,
+    subtitle_mode,
+    intervals
+):
+    """Подготавливает субтитры для последующего редактирования."""
+
+    if not file_path:
+        raise gr.Error("Сначала выберите аудио- или видеофайл.")
+
+    input_file = Path(file_path)
+
+    if not input_file.is_file():
+        raise gr.Error("Выбранный файл не найден.")
+
+    if input_file.suffix.lower() not in ALLOWED_EXTENSIONS:
+        raise gr.Error("Неподдерживаемый формат файла.")
+
+    try:
+        with input_file.open("rb") as uploaded_file:
+            response = requests.post(
+                PREPARE_API_URL,
+                files={
+                    "file": (
+                        input_file.name,
+                        uploaded_file,
+                        "application/octet-stream"
+                    )
+                },
+                data={
+                    "model_name": model_name,
+                    "target_language": target_language,
+                    "censor_profanity": str(censor_profanity).lower(),
+                    "subtitle_mode": subtitle_mode,
+                    "intervals": json.dumps(
+                        intervals,
+                        ensure_ascii=False
+                    )
+                },
+                timeout=1800
+            )
+
+        response.raise_for_status()
+
+        result = response.json()
+
+        session_id = result["session_id"]
+
+        segments = [
+            [
+                segment["start"],
+                segment["end"],
+                segment["text"]
+            ]
+            for segment in result["segments"]
+        ]
+
+        return (
+            session_id,
+            result["media_type"],
+            gr.update(
+                value=segments,
+                row_count=(max(1, len(segments)), "fixed")
+            ),
+            f"Подготовлено сегментов: {len(segments)}. Можно приступать к редактированию.",
+            None,
+            "Сегмент не выбран",
+            None
+        )
+
+    except requests.exceptions.ConnectionError:
+        raise gr.Error("Не удалось подключиться к FastAPI.")
+
+    except requests.exceptions.Timeout:
+        raise gr.Error("Время ожидания обработки истекло.")
+
+    except requests.exceptions.HTTPError as error:
+        try:
+            detail = error.response.json().get("detail", str(error))
+        except (ValueError, AttributeError):
+            detail = str(error)
+
+        raise gr.Error(f"Ошибка FastAPI: {detail}")
+
+    except requests.exceptions.RequestException as error:
+        raise gr.Error(f"Ошибка обращения к API: {error}")
+
+    except (KeyError, ValueError) as error:
+        raise gr.Error(f"Некорректный ответ сервера: {error}")
+
+
+def export_edited_subtitles(session_id, media_type, dataframe):
+    """Отправляет отредактированные субтитры на экспорт."""
+
+    if not session_id:
+        raise gr.Error("Сначала подготовьте субтитры для редактирования.")
+
+    if dataframe is None:
+        raise gr.Error("Таблица субтитров пуста.")
+
+    if hasattr(dataframe, "tolist"):
+        rows = dataframe.tolist()
+    else:
+        rows = list(dataframe)
+
+    segments = []
+
+    for index, row in enumerate(rows, start=1):
+        if not row or all(value is None or str(value).strip() == "" for value in row):
+            continue
+
+        if len(row) < 3:
+            raise gr.Error(f"Некорректная строка №{index}.")
+
+        try:
+            start = float(row[0])
+            end = float(row[1])
+            text = str(row[2]).strip()
+        except (ValueError, TypeError):
+            raise gr.Error(f"Проверьте время в строке №{index}.")
+
+        if start < 0 or end <= start:
+            raise gr.Error(f"Некорректный временной интервал в строке №{index}.")
+
+        if not text:
+            raise gr.Error(f"Текст в строке №{index} не должен быть пустым.")
+
+        segments.append({
+            "start": start,
+            "end": end,
+            "text": text
+        })
+
+    if not segments:
+        raise gr.Error("Нет субтитров для экспорта.")
+
+    try:
+        response = requests.post(
+            EXPORT_API_URL,
+            data={
+                "session_id": session_id,
+                "segments": json.dumps(segments, ensure_ascii=False)
+            },
+            timeout=1800
+        )
+
+        response.raise_for_status()
+
+        RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+        result_dir = RESULTS_DIR / str(uuid.uuid4())
+        result_dir.mkdir(parents=True, exist_ok=True)
+
+        if media_type == "video":
+            output_path = result_dir / "edited_subtitled_video.mp4"
+            output_path.write_bytes(response.content)
+
+            return (
+                str(output_path),
+                None,
+                "Отредактированные субтитры успешно встроены в видео!"
+            )
+
+        if media_type == "audio":
+            output_path = result_dir / "edited_subtitles.srt"
+            output_path.write_bytes(response.content)
+
+            return (
+                None,
+                str(output_path),
+                "Отредактированный файл SRT успешно создан!"
+            )
+
+        raise gr.Error("Неизвестный тип исходного файла.")
+
+    except requests.exceptions.ConnectionError:
+        raise gr.Error("Не удалось подключиться к FastAPI.")
+
+    except requests.exceptions.Timeout:
+        raise gr.Error("Время ожидания экспорта истекло.")
+
+    except requests.exceptions.HTTPError as error:
+        try:
+            detail = error.response.json().get("detail", str(error))
+        except (ValueError, AttributeError):
+            detail = str(error)
+
+        raise gr.Error(f"Ошибка FastAPI: {detail}")
+
+    except requests.exceptions.RequestException as error:
+        raise gr.Error(f"Ошибка обращения к API: {error}")
+
+def select_subtitle_segment(dataframe, evt: gr.SelectData):
+    """Определяет выбранный сегмент субтитров."""
+
+    if not evt.selected or evt.index is None:
+        return None, "Сегмент не выбран"
+
+    row_index = evt.index[0]
+
+    if dataframe is None or not 0 <= row_index < len(dataframe):
+        return None, "Сегмент не выбран"
+
+    row = dataframe[row_index]
+
+    if len(row) < 3:
+        return None, "Некорректный сегмент"
+
+    start = row[0]
+    end = row[1]
+    text = row[2]
+
+    segment_info = (
+        f"Сегмент №{row_index + 1} | "
+        f"{start} — {end} сек. | {text}"
+    )
+
+    return row_index, segment_info
+
+def delete_selected_segment(row_index, dataframe):
+    """Удаляет выбранный сегмент субтитров."""
+
+    if row_index is None:
+        raise gr.Error("Сначала выберите сегмент в таблице.")
+
+    if dataframe is None or not 0 <= row_index < len(dataframe):
+        raise gr.Error("Выбранный сегмент не найден.")
+
+    rows = list(dataframe)
+
+    if len(rows) <= 1:
+        raise gr.Error("Нельзя удалить последний сегмент.")
+
+    rows.pop(row_index)
+
+    return (
+        gr.update(
+            value=rows,
+            row_count=(len(rows), "fixed")
+        ),
+        None,
+        "Сегмент не выбран",
+        None
+    )
+
+def play_selected_segment(session_id, row_index, dataframe):
+    """Воспроизводит аудио выбранного сегмента."""
+
+    if not session_id:
+        raise gr.Error(
+            "Сначала подготовьте субтитры для редактирования."
+        )
+
+    if row_index is None:
+        raise gr.Error(
+            "Сначала выберите сегмент в таблице."
+        )
+
+    if dataframe is None or not 0 <= row_index < len(dataframe):
+        raise gr.Error(
+            "Выбранный сегмент не найден."
+        )
+
+    row = dataframe[row_index]
+
+    try:
+        start = float(row[0])
+        end = float(row[1])
+    except (ValueError, TypeError, IndexError):
+        raise gr.Error(
+            "Некорректные временные границы сегмента."
+        )
+
+    return preview_selected_segment(
+        session_id,
+        start,
+        end
+    )
+
+def preview_selected_segment(session_id, start, end):
+    """Получает аудиофрагмент для прослушивания."""
+
+    if not session_id:
+        raise gr.Error(
+            "Сначала подготовьте субтитры для редактирования."
+        )
+
+    if start is None or end is None:
+        raise gr.Error(
+            "Сначала выберите сегмент субтитров."
+        )
+
+    try:
+        response = requests.post(
+            PREVIEW_API_URL,
+            data={
+                "session_id": session_id,
+                "start": start,
+                "end": end
+            },
+            timeout=60
+        )
+
+        response.raise_for_status()
+
+        result_dir = RESULTS_DIR / str(uuid.uuid4())
+        result_dir.mkdir(parents=True, exist_ok=True)
+
+        preview_path = result_dir / "preview.wav"
+        preview_path.write_bytes(response.content)
+
+        return str(preview_path)
+
+    except requests.exceptions.ConnectionError:
+        raise gr.Error(
+            "Не удалось подключиться к FastAPI."
+        )
+
+    except requests.exceptions.Timeout:
+        raise gr.Error(
+            "Превышено время ожидания аудиофрагмента."
+        )
+
+    except requests.exceptions.HTTPError as error:
+        raise gr.Error(
+            f"Ошибка получения аудиофрагмента: "
+            f"{error.response.text}"
+        )
+
+    except requests.exceptions.RequestException as error:
+        raise gr.Error(
+            f"Ошибка запроса: {error}"
+        )
+
+    except OSError as error:
+        raise gr.Error(
+            f"Ошибка сохранения аудиофрагмента: {error}"
+        )
+
 LANGUAGE_CHOICES = [
     ("Оригинальный язык", "original"),
     ("Русский", "ru"),
@@ -236,6 +580,8 @@ def update_subtitle_mode(mode):
     )
 
 with gr.Blocks(title="SubtitleGenerator") as demo:
+    editor_session_state = gr.State(None)
+    editor_media_type_state = gr.State(None)
 
     intervals_state = gr.State([
         {
@@ -387,9 +733,63 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
         outputs=intervals_state
     )
 
+    gr.Markdown("## Редактор субтитров")
+    gr.Markdown(
+        "После подготовки субтитров здесь появятся распознанные фрагменты. "
+        "Вы можете редактировать текст, прослушивать аудиофрагменты "
+        "и удалять ненужные сегменты. "
+        "Временные отметки определяются автоматически "
+        "и недоступны для редактирования."
+    )
+
+    editor_dataframe = gr.Dataframe(
+        headers=["Начало (сек.)", "Конец (сек.)", "Текст"],
+        datatype=["number", "number", "str"],
+        type="array",
+        interactive=True,
+        static_columns=[0, 1],
+        row_count=(1, "fixed"),
+        column_count=(3, "fixed"),
+        label="Сегменты субтитров"
+    )
+
+    selected_row_state = gr.State(None)
+
+    selected_segment_info = gr.Textbox(
+        label="Выбранный сегмент",
+        value="Сегмент не выбран",
+        interactive=False
+    )
+
+    preview_button = gr.Button(
+        "Прослушать фрагмент",
+        variant="secondary"
+    )
+
+    delete_segment_button = gr.Button(
+        "Удалить выбранный сегмент",
+        variant="stop"
+    )
+
+    preview_audio = gr.Audio(
+        label="Аудиофрагмент выбранного сегмента",
+        interactive=False,
+        autoplay=True
+    )
+
+    editor_export_button = gr.Button(
+        "Сохранить отредактированные субтитры",
+        variant="primary"
+    )
+
     generate_button = gr.Button(
         "Создать субтитры",
         variant="primary"
+    )
+
+    editor_prepare_button = gr.Button(
+        "Подготовить субтитры для редактирования",
+        variant="secondary"
     )
 
     status = gr.Textbox(
@@ -433,6 +833,75 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
         ]
     )
 
+    # Подготовка субтитров для редактора.
+    editor_prepare_button.click(
+        fn=prepare_for_editor,
+        inputs=[
+            file_input,
+            model_input,
+            language_input,
+            censor_input,
+            subtitle_mode,
+            intervals_state
+        ],
+        outputs=[
+            editor_session_state,
+            editor_media_type_state,
+            editor_dataframe,
+            status,
+            selected_row_state,
+            selected_segment_info,
+            preview_audio
+        ]
+    )
+
+    # Экспорт отредактированных субтитров.
+    editor_export_button.click(
+        fn=export_edited_subtitles,
+        inputs=[
+            editor_session_state,
+            editor_media_type_state,
+            editor_dataframe
+        ],
+        outputs=[
+            video_output,
+            srt_output,
+            status
+        ]
+    )
+
+    editor_dataframe.select(
+        fn=select_subtitle_segment,
+        inputs=[editor_dataframe],
+        outputs=[
+            selected_row_state,
+            selected_segment_info
+        ]
+    )
+
+    preview_button.click(
+        fn=play_selected_segment,
+        inputs=[
+            editor_session_state,
+            selected_row_state,
+            editor_dataframe
+        ],
+        outputs=[preview_audio]
+    )
+
+    delete_segment_button.click(
+        fn=delete_selected_segment,
+        inputs=[
+            selected_row_state,
+            editor_dataframe
+        ],
+        outputs=[
+            editor_dataframe,
+            selected_row_state,
+            selected_segment_info,
+            preview_audio
+        ]
+    )
 
 if __name__ == "__main__":
     demo.launch(

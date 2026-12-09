@@ -30,6 +30,32 @@ def get_video_duration(video_path: Path) -> float:
 
     return float(duration)
 
+def get_media_duration(media_path: Path) -> float:
+    """Возвращает общую длительность аудио- или видеофайла."""
+
+    command = [
+        "ffprobe",
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(media_path)
+    ]
+
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        check=True
+    )
+
+    duration = result.stdout.strip()
+
+    if not duration:
+        raise ValueError(
+            "Не удалось определить длительность файла."
+        )
+
+    return float(duration)
 
 def burn_subtitles(
     video_path: str,

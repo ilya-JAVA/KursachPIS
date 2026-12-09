@@ -49,6 +49,171 @@ def translate_segments_by_intervals(
 
     return translated_segments
 
+
+def prepare_video_subtitles(
+    video_path: str,
+    model_name: str = "small",
+    target_language: str = "original",
+    censor_profanity: bool = False,
+    subtitle_mode: str = "single",
+    intervals: list | None = None,
+    output_dir: str = "output"
+) -> tuple[str, str | None]:
+    """Распознаёт речь, применяет цензуру и переводит субтитры.
+    Не встраивает субтитры в видео.
+    """
+
+    video = Path(video_path)
+
+    if not video.is_file():
+        raise FileNotFoundError("Выбранный видеофайл не найден.")
+
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    subtitles_path = (
+        output_path /
+        f"{video.stem}_{model_name}_{target_language}.srt"
+    )
+
+    censored_audio_path = (
+        output_path /
+        f"{video.stem}_{model_name}_{target_language}_censored.wav"
+    )
+
+    print("Шаг 1/4: распознаём речь...")
+    result = transcribe_video(str(video), model_name=model_name)
+
+    censored_audio_result = None
+
+    if censor_profanity:
+        print("Шаг 2/4: цензурируем ненормативную лексику...")
+
+        result["segments"], beep_intervals = censor_segments(
+            result["segments"],
+            result["language"]
+        )
+
+        print("Создаём обработанную аудиодорожку...")
+
+        censor_audio(
+            audio_path=str(video),
+            beep_intervals=beep_intervals,
+            output_path=str(censored_audio_path)
+        )
+
+        censored_audio_result = str(censored_audio_path)
+
+    else:
+        print("Шаг 2/4: цензурирование отключено.")
+
+    print("Шаг 3/4: переводим субтитры...")
+
+    if subtitle_mode == "multiple":
+        result["segments"] = translate_segments_by_intervals(
+            segments=result["segments"],
+            source_language=result["language"],
+            intervals=intervals or []
+        )
+    else:
+        result["segments"] = translate_segments(
+            segments=result["segments"],
+            source_language=result["language"],
+            target_language=target_language
+        )
+
+    print("Шаг 4/4: сохраняем субтитры...")
+
+    save_srt(result, str(subtitles_path))
+
+    print("Субтитры подготовлены!")
+    print(f"SRT: {subtitles_path}")
+
+    return str(subtitles_path), censored_audio_result
+
+
+def prepare_audio_subtitles(
+    audio_path: str,
+    model_name: str = "small",
+    target_language: str = "original",
+    censor_profanity: bool = False,
+    subtitle_mode: str = "single",
+    intervals: list | None = None,
+    output_dir: str = "output"
+) -> tuple[str, str | None]:
+    """Распознаёт аудио, применяет цензуру и переводит субтитры.
+    Не выполняет дополнительную обработку аудиофайла.
+    """
+
+    audio = Path(audio_path)
+
+    if not audio.is_file():
+        raise FileNotFoundError("Выбранный аудиофайл не найден.")
+
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    subtitles_path = (
+        output_path /
+        f"{audio.stem}_{model_name}_{target_language}.srt"
+    )
+
+    censored_audio_path = (
+        output_path /
+        f"{audio.stem}_{model_name}_{target_language}_censored.wav"
+    )
+
+    print("Шаг 1/4: распознаём речь...")
+    result = transcribe_video(str(audio), model_name=model_name)
+
+    censored_audio_result = None
+
+    if censor_profanity:
+        print("Шаг 2/4: цензурируем ненормативную лексику...")
+
+        result["segments"], beep_intervals = censor_segments(
+            result["segments"],
+            result["language"]
+        )
+
+        censor_audio(
+            audio_path=str(audio),
+            beep_intervals=beep_intervals,
+            output_path=str(censored_audio_path)
+        )
+
+        censored_audio_result = str(censored_audio_path)
+
+        print(f"Количество сигналов: {len(beep_intervals)}")
+
+    else:
+        print("Шаг 2/4: цензурирование отключено.")
+
+    print("Шаг 3/4: переводим субтитры...")
+
+    if subtitle_mode == "multiple":
+        result["segments"] = translate_segments_by_intervals(
+            segments=result["segments"],
+            source_language=result["language"],
+            intervals=intervals or []
+        )
+    else:
+        result["segments"] = translate_segments(
+            segments=result["segments"],
+            source_language=result["language"],
+            target_language=target_language
+        )
+
+    print("Шаг 4/4: сохраняем субтитры...")
+
+    save_srt(result, str(subtitles_path))
+
+    print("Субтитры подготовлены!")
+    print(f"SRT: {subtitles_path}")
+
+    return str(subtitles_path), censored_audio_result
+
+
 def process_video(
     video_path: str,
     model_name: str = "small",
