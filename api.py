@@ -199,7 +199,7 @@ async def prepare_subtitles(
             )
 
         if extension in video_extensions:
-            srt_path, censored_audio_path = prepare_video_subtitles(
+            srt_path, censored_audio_path, prepared_segments = prepare_video_subtitles(
                 str(input_path),
                 model_name=model_name,
                 target_language=target_language,
@@ -209,7 +209,7 @@ async def prepare_subtitles(
                 output_dir=str(session_dir)
             )
         else:
-            srt_path, censored_audio_path = prepare_audio_subtitles(
+            srt_path, censored_audio_path, prepared_segments = prepare_audio_subtitles(
                 str(input_path),
                 model_name=model_name,
                 target_language=target_language,
@@ -219,7 +219,40 @@ async def prepare_subtitles(
                 output_dir=str(session_dir)
             )
 
+        # Загружаем сегменты из сохранённого SRT.
+        # Используем именно эти временные отметки,
+        # чтобы сохранить совместимость с проверкой при экспорте.
         segments = load_srt(srt_path)
+
+        if subtitle_mode == "multiple":
+
+            # Проверяем соответствие количества сегментов.
+            if len(segments) != len(prepared_segments):
+                raise ValueError(
+                    "Количество сохранённых и подготовленных "
+                    "сегментов не совпадает."
+                )
+
+            # Объединяем данные SRT с информацией об интервалах.
+            for segment, prepared in zip(segments, prepared_segments):
+
+                # Проверяем соответствие временных отметок
+                # с учётом округления до миллисекунд.
+                if (
+                        round(segment["start"] * 1000)
+                        != round(prepared["start"] * 1000)
+                        or round(segment["end"] * 1000)
+                        != round(prepared["end"] * 1000)
+                        or segment["text"] != prepared["text"].strip()
+                ):
+                    raise ValueError(
+                        "Сохранённый сегмент не соответствует "
+                        "подготовленному сегменту."
+                    )
+
+                # Добавляем номер интервала и выбранный язык.
+                segment["interval_number"] = prepared["interval_number"]
+                segment["language"] = prepared["language"]
 
         return {
             "session_id": session_id,
@@ -446,10 +479,32 @@ async def export_subtitles(
                 audio_path=censored_audio
             )
 
+            # Создаём архив с результатами редактирования.
+            archive_path = session_dir / "edited_result.zip"
+
+            # Помещаем в архив видео и отредактированный SRT.
+            with zipfile.ZipFile(
+                    archive_path,
+                    mode="w",
+                    compression=zipfile.ZIP_DEFLATED
+            ) as archive:
+                # Добавляем видео со встроенными субтитрами.
+                archive.write(
+                    output_video,
+                    arcname="edited_subtitled_video.mp4"
+                )
+
+                # Добавляем отдельный файл субтитров.
+                archive.write(
+                    srt_path,
+                    arcname="edited_subtitles.srt"
+                )
+
+            # Отправляем архив с двумя файлами клиенту.
             return FileResponse(
-                path=output_video,
-                media_type="video/mp4",
-                filename="subtitled_video.mp4"
+                path=archive_path,
+                media_type="application/zip",
+                filename="edited_result.zip"
             )
 
         return FileResponse(
@@ -526,6 +581,18 @@ def preview_segment(
 
     original_path = original_files[0]
 
+    # Проверяем наличие цензурированной аудиодорожки.
+    censored_files = list(
+        session_dir.glob("*_censored.wav")
+    )
+
+    # Выбираем источник звука для прослушивания.
+    audio_source = (
+        censored_files[0]
+        if censored_files
+        else original_path
+    )
+
     # Проверяем длительность исходного файла.
     try:
         media_duration = get_media_duration(original_path)
@@ -548,7 +615,7 @@ def preview_segment(
         "ffmpeg",
         "-y",
         "-ss", str(start),
-        "-i", str(original_path),
+        "-i", str(audio_source),
         "-t", str(end - start),
         "-vn",
         "-ac", "1",

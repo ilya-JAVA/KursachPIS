@@ -190,6 +190,140 @@ def generate_subtitles(
         shutil.rmtree(result_dir, ignore_errors=True)
         raise gr.Error(f"Ошибка обработки: {error}")
 
+def format_editor_timestamp(seconds: float) -> str:
+    """Преобразует секунды в формат HH:MM:SS.mmm."""
+
+    # Переводим секунды в целое количество миллисекунд.
+    total_ms = round(seconds * 1000)
+
+    # Вычисляем количество часов.
+    hours = total_ms // 3_600_000
+
+    # Вычисляем количество минут.
+    minutes = (total_ms % 3_600_000) // 60_000
+
+    # Вычисляем количество секунд.
+    secs = (total_ms % 60_000) // 1000
+
+    # Получаем оставшиеся миллисекунды.
+    milliseconds = total_ms % 1000
+
+    # Формируем читаемую временную отметку.
+    return (
+        f"{hours:02d}:{minutes:02d}:"
+        f"{secs:02d}.{milliseconds:03d}"
+    )
+
+
+def parse_editor_timestamp(timestamp: str) -> float:
+    """Преобразует время HH:MM:SS.mmm обратно в секунды."""
+
+    # Разделяем время на часы, минуты и секунды.
+    hours, minutes, seconds_part = timestamp.split(":")
+
+    # Отделяем секунды от миллисекунд.
+    seconds, milliseconds = seconds_part.split(".")
+
+    # Преобразуем все составляющие в числа.
+    return (
+        int(hours) * 3600
+        + int(minutes) * 60
+        + int(seconds)
+        + int(milliseconds) / 1000
+    )
+
+def parse_editor_row(row) -> dict:
+    """Извлекает данные сегмента из строки редактора."""
+
+    # Проверяем количество столбцов в строке.
+    if len(row) == 3:
+
+        # Режим одного языка.
+        start, end, text = row
+
+        interval_number = None
+        language = None
+
+    elif len(row) == 5:
+
+        # Режим нескольких интервалов.
+        interval_number, language, start, end, text = row
+
+    else:
+        raise ValueError(
+            "Некорректное количество столбцов в строке."
+        )
+
+    # Возвращаем данные в едином формате.
+    return {
+        "start": start,
+        "end": end,
+        "text": text,
+        "interval_number": interval_number,
+        "language": language
+    }
+
+def build_editor_table(segments: list, subtitle_mode: str):
+    """Формирует таблицу редактора в зависимости от режима субтитров."""
+
+    # Создаём словарь соответствия кодов языков их названиям.
+    language_names = {
+        code: name
+        for name, code in LANGUAGE_CHOICES
+    }
+
+    rows = []
+
+    # Формируем таблицу для нескольких интервалов.
+    if subtitle_mode == "multiple":
+
+        for segment in segments:
+
+            # Получаем код языка сегмента.
+            language_code = segment["language"]
+
+            # Получаем читаемое название языка.
+            language_name = language_names.get(
+                language_code,
+                language_code
+            )
+
+            # Формируем строку из пяти столбцов.
+            rows.append([
+                str(segment["interval_number"]),
+                language_name,
+                format_editor_timestamp(segment["start"]),
+                format_editor_timestamp(segment["end"]),
+                segment["text"]
+            ])
+
+        return gr.update(
+            headers=["Интервал", "Язык", "Начало", "Конец", "Текст"],
+            datatype=["str"] * 5,
+            column_count=(5, "fixed"),
+            row_count=(max(1, len(rows)), "fixed"),
+            static_columns=[0, 1, 2, 3],
+            value=rows
+        )
+
+    # Формируем таблицу для режима одного языка.
+    for segment in segments:
+
+        rows.append([
+            format_editor_timestamp(segment["start"]),
+            format_editor_timestamp(segment["end"]),
+            segment["text"]
+        ])
+
+    return gr.update(
+        headers=["Начало", "Конец", "Текст"],
+        datatype=["str"] * 3,
+        column_count=(3, "fixed"),
+        row_count=(max(1, len(rows)), "fixed"),
+        static_columns=[0, 1],
+        value=rows
+    )
+
 def prepare_for_editor(
     file_path,
     model_name,
@@ -241,22 +375,19 @@ def prepare_for_editor(
 
         session_id = result["session_id"]
 
-        segments = [
-            [
-                segment["start"],
-                segment["end"],
-                segment["text"]
-            ]
-            for segment in result["segments"]
-        ]
+        # Получаем подготовленные сегменты от FastAPI.
+        segments = result["segments"]
+
+        # Формируем таблицу в зависимости от режима субтитров.
+        editor_table = build_editor_table(
+            segments,
+            subtitle_mode
+        )
 
         return (
             session_id,
             result["media_type"],
-            gr.update(
-                value=segments,
-                row_count=(max(1, len(segments)), "fixed")
-            ),
+            editor_table,
             f"Подготовлено сегментов: {len(segments)}. Можно приступать к редактированию.",
             None,
             "Сегмент не выбран",
@@ -304,15 +435,21 @@ def export_edited_subtitles(session_id, media_type, dataframe):
         if not row or all(value is None or str(value).strip() == "" for value in row):
             continue
 
-        if len(row) < 3:
-            raise gr.Error(f"Некорректная строка №{index}.")
-
         try:
-            start = float(row[0])
-            end = float(row[1])
-            text = str(row[2]).strip()
-        except (ValueError, TypeError):
-            raise gr.Error(f"Проверьте время в строке №{index}.")
+            # Извлекаем данные из строки таблицы.
+            segment = parse_editor_row(row)
+
+            # Преобразуем временные отметки в секунды.
+            start = parse_editor_timestamp(segment["start"])
+            end = parse_editor_timestamp(segment["end"])
+
+            # Получаем отредактированный текст субтитров.
+            text = str(segment["text"] or "").strip()
+
+        except (ValueError, TypeError, AttributeError):
+            raise gr.Error(
+                f"Некорректные данные в строке №{index}."
+            )
 
         if start < 0 or end <= start:
             raise gr.Error(f"Некорректный временной интервал в строке №{index}.")
@@ -346,13 +483,54 @@ def export_edited_subtitles(session_id, media_type, dataframe):
         result_dir.mkdir(parents=True, exist_ok=True)
 
         if media_type == "video":
-            output_path = result_dir / "edited_subtitled_video.mp4"
-            output_path.write_bytes(response.content)
 
+            # Сохраняем полученный от FastAPI ZIP-архив.
+            archive_path = result_dir / "edited_result.zip"
+            archive_path.write_bytes(response.content)
+
+            # Определяем пути к итоговым файлам.
+            video_path = result_dir / "edited_subtitled_video.mp4"
+            srt_path = result_dir / "edited_subtitles.srt"
+
+            try:
+                # Открываем архив с результатами.
+                with zipfile.ZipFile(archive_path, "r") as archive:
+
+                    # Проверяем наличие необходимых файлов.
+                    required_files = {
+                        "edited_subtitled_video.mp4",
+                        "edited_subtitles.srt"
+                    }
+
+                    if not required_files.issubset(archive.namelist()):
+                        raise gr.Error(
+                            "В архиве отсутствуют необходимые файлы."
+                        )
+
+                    # Извлекаем видео и файл субтитров.
+                    archive.extract(
+                        "edited_subtitled_video.mp4",
+                        result_dir
+                    )
+
+                    archive.extract(
+                        "edited_subtitles.srt",
+                        result_dir
+                    )
+
+            except zipfile.BadZipFile:
+                raise gr.Error(
+                    "Получен некорректный архив с результатами."
+                )
+
+            # Удаляем архив, поскольку он больше не нужен.
+            archive_path.unlink(missing_ok=True)
+
+            # Возвращаем оба файла в интерфейс.
             return (
-                str(output_path),
-                None,
-                "Отредактированные субтитры успешно встроены в видео!"
+                str(video_path),
+                str(srt_path),
+                "Отредактированное видео и файл SRT успешно созданы!"
             )
 
         if media_type == "audio":
@@ -397,17 +575,29 @@ def select_subtitle_segment(dataframe, evt: gr.SelectData):
 
     row = dataframe[row_index]
 
-    if len(row) < 3:
+    # Получаем данные независимо от количества столбцов.
+    try:
+        segment = parse_editor_row(row)
+    except (ValueError, TypeError):
         return None, "Некорректный сегмент"
 
-    start = row[0]
-    end = row[1]
-    text = row[2]
+    start = segment["start"]
+    end = segment["end"]
+    text = segment["text"]
 
-    segment_info = (
-        f"Сегмент №{row_index + 1} | "
-        f"{start} — {end} сек. | {text}"
-    )
+    # Формируем информацию о выбранном сегменте.
+    segment_info = f"Сегмент №{row_index + 1} | "
+
+    # Добавляем информацию об интервале и языке,
+    # если используется режим нескольких интервалов.
+    if segment["interval_number"] is not None:
+        segment_info += (
+            f"Интервал №{segment['interval_number']} | "
+            f"{segment['language']} | "
+        )
+
+    # Добавляем время и текст субтитров.
+    segment_info += f"{start} — {end} | {text}"
 
     return row_index, segment_info
 
@@ -458,8 +648,12 @@ def play_selected_segment(session_id, row_index, dataframe):
     row = dataframe[row_index]
 
     try:
-        start = float(row[0])
-        end = float(row[1])
+        # Получаем данные выбранного сегмента.
+        segment = parse_editor_row(row)
+
+        # Преобразуем временные отметки в секунды.
+        start = parse_editor_timestamp(segment["start"])
+        end = parse_editor_timestamp(segment["end"])
     except (ValueError, TypeError, IndexError):
         raise gr.Error(
             "Некорректные временные границы сегмента."
@@ -733,6 +927,16 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
         outputs=intervals_state
     )
 
+    generate_button = gr.Button(
+        "Создать субтитры",
+        variant="primary"
+    )
+
+    editor_prepare_button = gr.Button(
+        "Подготовить субтитры для редактирования",
+        variant="secondary"
+    )
+
     gr.Markdown("## Редактор субтитров")
     gr.Markdown(
         "После подготовки субтитров здесь появятся распознанные фрагменты. "
@@ -743,8 +947,8 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
     )
 
     editor_dataframe = gr.Dataframe(
-        headers=["Начало (сек.)", "Конец (сек.)", "Текст"],
-        datatype=["number", "number", "str"],
+        headers=["Начало", "Конец", "Текст"],
+        datatype=["str", "str", "str"],
         type="array",
         interactive=True,
         static_columns=[0, 1],
@@ -780,16 +984,6 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
     editor_export_button = gr.Button(
         "Сохранить отредактированные субтитры",
         variant="primary"
-    )
-
-    generate_button = gr.Button(
-        "Создать субтитры",
-        variant="primary"
-    )
-
-    editor_prepare_button = gr.Button(
-        "Подготовить субтитры для редактирования",
-        variant="secondary"
     )
 
     status = gr.Textbox(

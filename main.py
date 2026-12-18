@@ -11,40 +11,59 @@ def translate_segments_by_intervals(
     source_language: str,
     intervals: list
 ) -> list:
-    """Создаёт субтитры только в заданных временных интервалах."""
+    """Создаёт субтитры в заданных интервалах
+    и сохраняет информацию об их принадлежности.
+    """
 
     translated_segments = []
 
     for segment in segments:
+
+        # Получаем время начала сегмента.
         segment_start = segment["start"]
 
+        # Ищем подходящий интервал вместе с его номером.
         matching_interval = next(
             (
-                interval
-                for interval in intervals
+                (index, interval)
+                for index, interval in enumerate(intervals, start=1)
                 if interval["start"] <= segment_start < interval["end"]
             ),
             None
         )
 
-        # Не добавляем сегменты вне заданных интервалов.
+        # Пропускаем сегменты вне заданных интервалов.
         if matching_interval is None:
             continue
 
-        target_language = matching_interval["language"]
+        # Получаем номер интервала и его настройки.
+        interval_number, interval = matching_interval
 
-        # Если язык интервала совпадает с языком оригинала,
-        # оставляем распознанный текст без перевода.
-        if target_language == source_language:
-            translated_segments.append(segment.copy())
+        # Определяем выбранный язык субтитров.
+        target_language = interval["language"]
+
+        # Создаём копию сегмента, чтобы не изменять оригинал.
+        prepared_segment = segment.copy()
+
+        # Сохраняем номер интервала.
+        prepared_segment["interval_number"] = interval_number
+
+        # Сохраняем выбранный язык интервала.
+        prepared_segment["language"] = target_language
+
+        # Если перевод не требуется, сохраняем исходный текст.
+        if target_language in {"original", source_language}:
+            translated_segments.append(prepared_segment)
             continue
 
+        # Переводим сегмент на выбранный язык.
         translated_segment = translate_segments(
-            segments=[segment],
+            segments=[prepared_segment],
             source_language=source_language,
             target_language=target_language
         )
 
+        # Добавляем переведённые сегменты в результат.
         translated_segments.extend(translated_segment)
 
     return translated_segments
@@ -58,7 +77,7 @@ def prepare_video_subtitles(
     subtitle_mode: str = "single",
     intervals: list | None = None,
     output_dir: str = "output"
-) -> tuple[str, str | None]:
+) -> tuple[str, str | None, list]:
     """Распознаёт речь, применяет цензуру и переводит субтитры.
     Не встраивает субтитры в видео.
     """
@@ -129,7 +148,12 @@ def prepare_video_subtitles(
     print("Субтитры подготовлены!")
     print(f"SRT: {subtitles_path}")
 
-    return str(subtitles_path), censored_audio_result
+    # Возвращаем пути к файлам и подготовленные сегменты.
+    return (
+        str(subtitles_path),
+        censored_audio_result,
+        result["segments"]
+    )
 
 
 def prepare_audio_subtitles(
@@ -140,7 +164,7 @@ def prepare_audio_subtitles(
     subtitle_mode: str = "single",
     intervals: list | None = None,
     output_dir: str = "output"
-) -> tuple[str, str | None]:
+) -> tuple[str, str | None, list]:
     """Распознаёт аудио, применяет цензуру и переводит субтитры.
     Не выполняет дополнительную обработку аудиофайла.
     """
@@ -211,7 +235,12 @@ def prepare_audio_subtitles(
     print("Субтитры подготовлены!")
     print(f"SRT: {subtitles_path}")
 
-    return str(subtitles_path), censored_audio_result
+    # Возвращаем пути к файлам и подготовленные сегменты.
+    return (
+        str(subtitles_path),
+        censored_audio_result,
+        result["segments"]
+    )
 
 
 def process_video(
