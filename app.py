@@ -923,6 +923,7 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
     # Обработчик добавления интервала регистрируется один раз.
     add_interval_button.click(
         fn=add_interval,
+        api_description="Добавить языковой интервал.",
         inputs=intervals_state,
         outputs=intervals_state
     )
@@ -1002,6 +1003,7 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
     # Переключение между режимами.
     subtitle_mode.change(
         fn=update_subtitle_mode,
+        api_description="Переключить режим выбора языка.",
         inputs=subtitle_mode,
         outputs=[
             language_input,
@@ -1012,6 +1014,7 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
     # Запуск генерации субтитров.
     generate_button.click(
         fn=generate_subtitles,
+        api_description="Создать субтитры для видео или аудио.",
         inputs=[
             file_input,
             model_input,
@@ -1030,6 +1033,7 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
     # Подготовка субтитров для редактора.
     editor_prepare_button.click(
         fn=prepare_for_editor,
+        api_description="Загрузить распознанные фразы в редактор.",
         inputs=[
             file_input,
             model_input,
@@ -1052,6 +1056,7 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
     # Экспорт отредактированных субтитров.
     editor_export_button.click(
         fn=export_edited_subtitles,
+        api_description="Сохранить результат с учётом правок.",
         inputs=[
             editor_session_state,
             editor_media_type_state,
@@ -1066,6 +1071,7 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
 
     editor_dataframe.select(
         fn=select_subtitle_segment,
+        api_description="Показать сведения о выбранной фразе.",
         inputs=[editor_dataframe],
         outputs=[
             selected_row_state,
@@ -1075,6 +1081,7 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
 
     preview_button.click(
         fn=play_selected_segment,
+        api_description="Прослушать выбранную фразу.",
         inputs=[
             editor_session_state,
             selected_row_state,
@@ -1085,6 +1092,7 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
 
     delete_segment_button.click(
         fn=delete_selected_segment,
+        api_description="Удалить выбранную фразу из субтитров.",
         inputs=[
             selected_row_state,
             editor_dataframe
@@ -1098,7 +1106,129 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
     )
 
 if __name__ == "__main__":
+
+    russian_api = r"""
+    <script>
+    (() => {
+        const translations = {
+            "API documentation": "Документация API",
+            "API Documentation": "Документация API",
+            "API Recorder": "Запись запросов API",
+            "API endpoints": "методов API",
+            "API name:": "Название метода:",
+            "API name": "Название метода",
+            "Copy Page": "Скопировать страницу",
+            "Copy": "Копировать",
+            "Copied!": "Скопировано!",
+            "Accepts": "Принимает",
+            "Returns": "Возвращает",
+            "parameters": "параметров",
+            "parameter": "параметр",
+            "element": "элемент",
+            "elements": "элементов",
+            "required": "обязательно",
+            "optional": "необязательно",
+            "Default": "По умолчанию",
+            "docs": "документация",
+            "Close": "Закрыть"
+        };
+
+        function translateText(text) {
+            const key = text.trim();
+
+            if (Object.hasOwn(translations, key)) {
+                return text.replace(key, translations[key]);
+            }
+
+            return text
+                .replace(
+                    "Choose one of the following ways to interact with the API.",
+                    "Выберите один из способов взаимодействия с API."
+                )
+                .replace(
+                    "Install the Python client",
+                    "Установите клиент Python"
+                )
+                .replace(
+                    "if you don't already have it installed.",
+                    "если он ещё не установлен."
+                )
+                .replace(
+                    "Find the API endpoint below corresponding to your desired function in the app.",
+                    "Найдите ниже метод API, соответствующий нужной функции приложения."
+                )
+                .replace(
+                    "Copy the code snippet, replacing the placeholder values with your own input data.",
+                    "Скопируйте пример кода и подставьте свои данные."
+                )
+                .replace(
+                    "Or use the",
+                    "Или используйте"
+                )
+                .replace(
+                    "to automatically generate your API requests.",
+                    "для автоматического формирования запросов к API."
+                )
+                .replace(/Accepts (\d+) parameters?:?/g,
+                    "Входные параметры ($1)")
+                .replace(/Returns (\d+) elements?/g,
+                    "Возвращаемые значения ($1)")
+                .replace(/(\d+) API endpoints?/g,
+                    "Количество методов API — $1")
+                .replace(/API documentation/g,
+                    "Документация API")
+                .replace(/API name:/g,
+                    "Название метода:");
+        }
+
+        function translatePage() {
+            if (new URLSearchParams(location.search).get("view") !== "api") {
+                return;
+            }
+
+            const walker = document.createTreeWalker(
+                document.body,
+                NodeFilter.SHOW_TEXT
+            );
+
+            let node;
+
+            while (node = walker.nextNode()) {
+                const parent = node.parentElement;
+
+                if (!parent || parent.closest(
+                    "script, style, pre, code, textarea, input, [contenteditable]"
+                )) {
+                    continue;
+                }
+
+                const translated = translateText(node.nodeValue);
+
+                if (translated !== node.nodeValue) {
+                    node.nodeValue = translated;
+                }
+            }
+        }
+
+        window.addEventListener("load", () => {
+            translatePage();
+
+            const observer = new MutationObserver(translatePage);
+
+            observer.observe(document.body, {
+                childList: true,
+                subtree: true,
+                characterData: true
+            });
+
+            setInterval(translatePage, 1500);
+        });
+    })();
+    </script>
+    """
+
     demo.launch(
         server_name="127.0.0.1",
-        server_port=7860
+        server_port=7860,
+        head=russian_api
     )

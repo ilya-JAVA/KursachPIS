@@ -31,18 +31,33 @@ logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s"
 )
 
-logger = logging.getLogger(__name__)
+from project_logging import configure_logging, install_request_logging, log_generation
+
+logger = configure_logging()
 
 EDITOR_SESSIONS_DIR = Path("output/editor_sessions")
 EDITOR_SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(
-    title="SubtitleGenerator API",
-    description="API для автоматической генерации субтитров с помощью Whisper",
+    title="SubtitleGenerator — генератор субтитров",
+    description=(
+        "Для автоматического создания субтитров используйте `/transcribe`. "
+        "Для редактирования сначала вызовите `/prepare`. Передайте полученный "
+        "`session_id` в `/preview` для прослушивания или в `/export` для сохранения. "
+        "При редактировании можно менять текст и удалять фразы. "
+        "Сохраните исходные временные отметки оставшихся фраз."
+    ),
     version="1.0.0"
 )
 
-@app.get("/health")
+install_request_logging(app, logger)
+
+@app.get(
+    "/health",
+    tags=["Состояние сервера"],
+    summary="Проверить доступность API",
+    response_description="Сервер доступен.",
+)
 async def health_check():
     """Проверка работоспособности API."""
     return {
@@ -69,16 +84,28 @@ def parse_timestamp(value: str) -> float:
     return hours * 3600 + minutes * 60 + seconds
 
 
-@app.post("/prepare")
+@app.post(
+    "/prepare",
+    tags=["Редактор"],
+    summary="Подготовить субтитры к редактированию",
+    response_description="Идентификатор сеанса, имя и тип файла, список фраз с временными отметками.",
+    responses={
+        400: {"description": "Проверьте переданные данные."},
+        422: {"description": "Отсутствует обязательное поле или неверно указан тип значения."},
+        500: {"description": "Ошибка обработки на сервере."},
+    },
+)
 async def prepare_subtitles(
-    file: UploadFile = File(...),
-    model_name: str = Form("small"),
-    target_language: str = Form("original"),
-    censor_profanity: bool = Form(False),
-    subtitle_mode: str = Form("single"),
-    intervals: str = Form("[]")
+    file: UploadFile = File(..., description='Видео MP4, MOV, MKV, AVI или аудио MP3, WAV, M4A, FLAC, OGG.'),
+    model_name: str = Form("small", description='Модель Whisper. small работает быстрее, medium может точнее распознавать речь.'),
+    target_language: str = Form("original", description='original — без перевода, ru — русский, en — английский, de — немецкий, fr — французский, es — испанский, zh — китайский.'),
+    censor_profanity: bool = Form(False, description='Заменить ненормативную лексику звёздочками в тексте и сигналом в звуковой дорожке.'),
+    subtitle_mode: str = Form("single", description='single — один язык для всей записи. multiple — языки по интервалам. Учитывается время начала фразы.'),
+    intervals: str = Form("[]", description='Непересекающиеся интервалы в формате JSON. Пример `[{"start":"00:00:00","end":"00:01:30","language":"ru"}]`.')
 ):
     """Подготавливает субтитры для последующего редактирования."""
+    logger.info('Подготовка субтитров к редактированию')
+    log_generation(logger, model_name, target_language, censor_profanity, subtitle_mode)
 
     video_extensions = {".mp4", ".mov", ".mkv", ".avi"}
     audio_extensions = {".mp3", ".wav", ".m4a", ".flac", ".ogg"}
@@ -278,12 +305,24 @@ async def prepare_subtitles(
         await file.close()
 
 
-@app.post("/export")
+@app.post(
+    "/export",
+    tags=["Редактор"],
+    summary="Сохранить отредактированные субтитры",
+    response_description="Для видео — архив с MP4 и SRT. Для аудио — файл SRT.",
+    responses={
+        400: {"description": "Проверьте переданные данные."},
+        422: {"description": "Отсутствует обязательное поле или неверно указан тип значения."},
+        500: {"description": "Ошибка обработки на сервере."},
+        404: {"description": "Сеанс или файл не найден."},
+    },
+)
 async def export_subtitles(
-    session_id: str = Form(...),
-    segments: str = Form(...)
+    session_id: str = Form(..., description='Значение session_id из ответа /prepare.'),
+    segments: str = Form(..., description='Список фраз в формате JSON. Пример `[{"start":2.56,"end":5.16,"text":"Привет!"}]`. Используйте время из /prepare.')
 ):
     """Экспортирует отредактированные субтитры."""
+    logger.info('Экспорт отредактированных субтитров')
 
     # Проверяем идентификатор сессии.
     try:
@@ -527,13 +566,25 @@ async def export_subtitles(
             detail="Не удалось экспортировать результат."
         )
 
-@app.post("/preview")
+@app.post(
+    "/preview",
+    tags=["Редактор"],
+    summary="Прослушать фрагмент с учётом настроек цензуры",
+    response_description="Аудиофрагмент в формате WAV.",
+    responses={
+        400: {"description": "Проверьте переданные данные."},
+        422: {"description": "Отсутствует обязательное поле или неверно указан тип значения."},
+        500: {"description": "Ошибка обработки на сервере."},
+        404: {"description": "Сеанс или файл не найден."},
+    },
+)
 def preview_segment(
-    session_id: str = Form(...),
-    start: float = Form(...),
-    end: float = Form(...)
+    session_id: str = Form(..., description='Значение session_id из ответа /prepare.'),
+    start: float = Form(..., description='Начало фрагмента в секундах, например 2.56.'),
+    end: float = Form(..., description='Конец фрагмента в секундах, например 5.16.')
 ):
     """Возвращает аудиофрагмент выбранного сегмента."""
+    logger.info('Прослушивание сегмента')
 
     # Проверяем идентификатор сессии.
     try:
@@ -650,16 +701,28 @@ def preview_segment(
             missing_ok=True
         )
     )
-@app.post("/transcribe")
+@app.post(
+    "/transcribe",
+    tags=["Генерация субтитров"],
+    summary="Создать субтитры автоматически",
+    response_description="ZIP-архив с SRT и, для видео, роликом со встроенными субтитрами.",
+    responses={
+        400: {"description": "Проверьте переданные данные."},
+        422: {"description": "Отсутствует обязательное поле или неверно указан тип значения."},
+        500: {"description": "Ошибка обработки на сервере."},
+    },
+)
 async def transcribe_video(
-    file: UploadFile = File(...),
-    model_name: str = Form("small"),
-    target_language: str = Form("original"),
-    censor_profanity: bool = Form(False),
-    subtitle_mode: str = Form("single"),
-    intervals: str = Form("[]")
+    file: UploadFile = File(..., description='Видео MP4, MOV, MKV, AVI или аудио MP3, WAV, M4A, FLAC, OGG.'),
+    model_name: str = Form("small", description='Модель Whisper. small работает быстрее, medium может точнее распознавать речь.'),
+    target_language: str = Form("original", description='original — без перевода, ru — русский, en — английский, de — немецкий, fr — французский, es — испанский, zh — китайский.'),
+    censor_profanity: bool = Form(False, description='Заменить ненормативную лексику звёздочками в тексте и сигналом в звуковой дорожке.'),
+    subtitle_mode: str = Form("single", description='single — один язык для всей записи. multiple — языки по интервалам. Учитывается время начала фразы.'),
+    intervals: str = Form("[]", description='Непересекающиеся интервалы в формате JSON. Пример `[{"start":"00:00:00","end":"00:01:30","language":"ru"}]`.')
 ):
     """Распознаёт речь, создаёт SRT и обрабатывает аудио и видео."""
+    logger.info('Автоматическая генерация субтитров')
+    log_generation(logger, model_name, target_language, censor_profanity, subtitle_mode)
 
     video_extensions = {".mp4", ".mov", ".mkv", ".avi"}
     audio_extensions = {".mp3", ".wav", ".m4a", ".flac", ".ogg"}
