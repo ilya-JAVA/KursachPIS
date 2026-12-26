@@ -20,3 +20,4 @@ output/
 
 # Test videos and datasets
 data/
+.gradio/

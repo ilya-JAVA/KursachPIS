@@ -2,29 +2,21 @@ import logging
 import shutil
 import tempfile
 import uuid
-import zipfile
+import asyncio
 import json
 import subprocess
 import math
 
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Request
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
-from main import (
-    process_video,
-    process_audio,
-    prepare_video_subtitles,
-    prepare_audio_subtitles
-)
-
+from interval_validation import parse_timestamp, validate_intervals
+from media_jobs import check_page, close_page, run_job
 from subtitle_generator import load_srt, save_segments_to_srt
-from video_processor import (
-    burn_subtitles,
-    get_media_duration
-)
+from video_processor import get_media_duration
 
 logging.basicConfig(
     level=logging.INFO,
@@ -50,27 +42,36 @@ async def health_check():
         "message": "SubtitleGenerator API is running"
     }
 
-def parse_timestamp(value: str) -> float:
-    """Преобразует время HH:MM:SS в секунды."""
 
-    if not isinstance(value, str):
-        raise ValueError("Время должно быть строкой.")
+@app.post("/cancel", include_in_schema=False)
+async def cancel_page(page: uuid.UUID = Form(...)):
+    """Отменяет только операции закрытой вкладки локального интерфейса."""
+    close_page(page)
+    return {"cancelled": True}
 
-    parts = value.strip().split(":")
 
-    if len(parts) != 3:
-        raise ValueError("Используй формат HH:MM:SS.")
+def read_intervals(raw, mode):
+    try:
+        return validate_intervals(json.loads(raw), mode)
+    except json.JSONDecodeError:
+        raise HTTPException(400, "Некорректный JSON интервалов.")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
-    hours, minutes, seconds = map(int, parts)
 
-    if hours < 0 or not 0 <= minutes < 60 or not 0 <= seconds < 60:
-        raise ValueError("Некорректное значение времени.")
-
-    return hours * 3600 + minutes * 60 + seconds
+async def save_upload(request, file, target):
+    await check_page(request)
+    with target.open("wb") as buffer:
+        while chunk := await file.read(1024 * 1024):
+            buffer.write(chunk)
+            await check_page(request)
+    if not target.stat().st_size:
+        raise HTTPException(400, "Загруженный файл пуст.")
 
 
 @app.post("/prepare")
 async def prepare_subtitles(
+    request: Request,
     file: UploadFile = File(...),
     model_name: str = Form("small"),
     target_language: str = Form("original"),
@@ -102,76 +103,7 @@ async def prepare_subtitles(
             detail="Неподдерживаемый режим субтитров."
         )
 
-    try:
-        intervals_data = json.loads(intervals)
-    except json.JSONDecodeError:
-        raise HTTPException(
-            status_code=400,
-            detail="Некорректный формат временных интервалов."
-        )
-
-    if not isinstance(intervals_data, list):
-        raise HTTPException(
-            status_code=400,
-            detail="Интервалы должны быть списком."
-        )
-
-    allowed_languages = {"original", "ru", "en", "de", "fr", "es", "zh"}
-
-    if subtitle_mode == "multiple" and not intervals_data:
-        raise HTTPException(
-            status_code=400,
-            detail="Необходимо указать хотя бы один интервал."
-        )
-
-    for interval in intervals_data:
-        if not isinstance(interval, dict):
-            raise HTTPException(
-                status_code=400,
-                detail="Некорректный формат интервала."
-            )
-
-        if not all(key in interval for key in ("start", "end", "language")):
-            raise HTTPException(
-                status_code=400,
-                detail="В интервале отсутствуют обязательные поля."
-            )
-
-        if interval["language"] not in allowed_languages:
-            raise HTTPException(
-                status_code=400,
-                detail="Неподдерживаемый язык интервала."
-            )
-
-        try:
-            interval["start"] = parse_timestamp(interval["start"])
-            interval["end"] = parse_timestamp(interval["end"])
-        except (ValueError, TypeError):
-            raise HTTPException(
-                status_code=400,
-                detail="Некорректное время интервала."
-            )
-
-        if interval["start"] >= interval["end"]:
-            raise HTTPException(
-                status_code=400,
-                detail="Начало интервала должно быть раньше окончания."
-            )
-
-    if subtitle_mode == "multiple":
-        for i in range(len(intervals_data)):
-            for j in range(i + 1, len(intervals_data)):
-                first = intervals_data[i]
-                second = intervals_data[j]
-
-                if (
-                    first["start"] < second["end"]
-                    and second["start"] < first["end"]
-                ):
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Вы указали пересекающиеся интервалы."
-                    )
+    intervals_data = read_intervals(intervals, subtitle_mode)
 
     filename = file.filename or ""
     extension = Path(filename).suffix.lower()
@@ -189,35 +121,18 @@ async def prepare_subtitles(
     input_path = session_dir / f"original{extension}"
 
     try:
-        with input_path.open("wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-
-        if input_path.stat().st_size == 0:
-            raise HTTPException(
-                status_code=400,
-                detail="Загруженный файл пуст."
-            )
-
-        if extension in video_extensions:
-            srt_path, censored_audio_path, prepared_segments = prepare_video_subtitles(
-                str(input_path),
-                model_name=model_name,
-                target_language=target_language,
-                censor_profanity=censor_profanity,
-                subtitle_mode=subtitle_mode,
-                intervals=intervals_data,
-                output_dir=str(session_dir)
-            )
-        else:
-            srt_path, censored_audio_path, prepared_segments = prepare_audio_subtitles(
-                str(input_path),
-                model_name=model_name,
-                target_language=target_language,
-                censor_profanity=censor_profanity,
-                subtitle_mode=subtitle_mode,
-                intervals=intervals_data,
-                output_dir=str(session_dir)
-            )
+        await save_upload(request, file, input_path)
+        await run_job(
+            request, session_dir, "prepare", input_path,
+            video=extension in video_extensions, model_name=model_name,
+            target_language=target_language, censor_profanity=censor_profanity,
+            subtitle_mode=subtitle_mode, intervals=intervals_data
+        )
+        manifest = session_dir / "prepared.json"
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        manifest.unlink()
+        prepared_segments = data["segments"]
+        srt_path = session_dir / data["srt"]
 
         # Загружаем сегменты из сохранённого SRT.
         # Используем именно эти временные отметки,
@@ -261,7 +176,7 @@ async def prepare_subtitles(
             "segments": segments
         }
 
-    except HTTPException:
+    except (HTTPException, asyncio.CancelledError):
         shutil.rmtree(session_dir, ignore_errors=True)
         raise
 
@@ -280,6 +195,7 @@ async def prepare_subtitles(
 
 @app.post("/export")
 async def export_subtitles(
+    request: Request,
     session_id: str = Form(...),
     segments: str = Form(...)
 ):
@@ -430,7 +346,7 @@ async def export_subtitles(
 
     # Проверяем временные метки относительно длительности файла.
     try:
-        media_duration = get_media_duration(original_path)
+        media_duration = await asyncio.to_thread(get_media_duration, original_path)
     except Exception:
         logger.exception("Не удалось определить длительность файла.")
         raise HTTPException(
@@ -448,87 +364,32 @@ async def export_subtitles(
                 )
             )
 
-    # Сохраняем отредактированный SRT.
-    srt_path = session_dir / "edited_subtitles.srt"
-
-    save_segments_to_srt(
-        validated_segments,
-        str(srt_path)
-    )
-
-    video_extensions = {".mp4", ".mov", ".mkv", ".avi"}
-
+    directory = Path(tempfile.mkdtemp(prefix="sub_export_"))
     try:
-        if original_path.suffix.lower() in video_extensions:
-            censored_files = list(
-                session_dir.glob("*_censored.wav")
-            )
-
-            censored_audio = (
-                str(censored_files[0])
-                if censored_files
-                else None
-            )
-
-            output_video = session_dir / "final_video.mp4"
-
-            burn_subtitles(
-                video_path=str(original_path),
-                subtitles_path=str(srt_path),
-                output_path=str(output_video),
-                audio_path=censored_audio
-            )
-
-            # Создаём архив с результатами редактирования.
-            archive_path = session_dir / "edited_result.zip"
-
-            # Помещаем в архив видео и отредактированный SRT.
-            with zipfile.ZipFile(
-                    archive_path,
-                    mode="w",
-                    compression=zipfile.ZIP_DEFLATED
-            ) as archive:
-                # Добавляем видео со встроенными субтитрами.
-                archive.write(
-                    output_video,
-                    arcname="edited_subtitled_video.mp4"
-                )
-
-                # Добавляем отдельный файл субтитров.
-                archive.write(
-                    srt_path,
-                    arcname="edited_subtitles.srt"
-                )
-
-            # Отправляем архив с двумя файлами клиенту.
-            return FileResponse(
-                path=archive_path,
-                media_type="application/zip",
-                filename="edited_result.zip"
-            )
-
-        return FileResponse(
-            path=srt_path,
-            media_type="application/x-subrip",
-            filename="edited_subtitles.srt"
-        )
-
-    except HTTPException:
+        await check_page(request)
+        result = directory / "edited_subtitles.srt"
+        save_segments_to_srt(validated_segments, str(result))
+        mime = "application/x-subrip"
+        if original_path.suffix.lower() in {".mp4", ".mov", ".mkv", ".avi"}:
+            audio = next(session_dir.glob("*_censored.wav"), None)
+            await run_job(request, directory, "export", original_path,
+                          audio=str(audio.resolve()) if audio else None)
+            result = directory / "edited_result.zip"
+            mime = "application/zip"
+        return FileResponse(result, media_type=mime, filename=result.name,
+                            background=BackgroundTask(shutil.rmtree, directory, ignore_errors=True))
+    except (HTTPException, asyncio.CancelledError):
+        shutil.rmtree(directory, ignore_errors=True)
         raise
-
     except Exception:
-        logger.exception(
-            "Ошибка экспорта субтитров: %s",
-            session_id
-        )
+        shutil.rmtree(directory, ignore_errors=True)
+        logger.exception("Ошибка экспорта субтитров")
+        raise HTTPException(500, "Не удалось экспортировать результат.")
 
-        raise HTTPException(
-            status_code=500,
-            detail="Не удалось экспортировать результат."
-        )
 
 @app.post("/preview")
-def preview_segment(
+async def preview_segment(
+    request: Request,
     session_id: str = Form(...),
     start: float = Form(...),
     end: float = Form(...)
@@ -595,7 +456,7 @@ def preview_segment(
 
     # Проверяем длительность исходного файла.
     try:
-        media_duration = get_media_duration(original_path)
+        media_duration = await asyncio.to_thread(get_media_duration, original_path)
     except (ValueError, OSError, subprocess.SubprocessError):
         raise HTTPException(
             status_code=500,
@@ -608,50 +469,23 @@ def preview_segment(
             detail="Конец сегмента превышает длительность файла."
         )
 
-    # Создаём временный файл для прослушивания.
-    preview_path = session_dir / f"preview_{uuid.uuid4()}.wav"
-
-    command = [
-        "ffmpeg",
-        "-y",
-        "-ss", str(start),
-        "-i", str(audio_source),
-        "-t", str(end - start),
-        "-vn",
-        "-ac", "1",
-        "-ar", "44100",
-        "-c:a", "pcm_s16le",
-        str(preview_path)
-    ]
-
+    directory = Path(tempfile.mkdtemp(prefix="sub_preview_"))
     try:
-        subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            check=True
-        )
-    except (OSError, subprocess.SubprocessError):
-        preview_path.unlink(missing_ok=True)
+        await run_job(request, directory, "preview", audio_source, start=start, duration=end-start)
+        return FileResponse(directory / "preview.wav", media_type="audio/wav", filename="preview.wav",
+                            background=BackgroundTask(shutil.rmtree, directory, ignore_errors=True))
+    except (HTTPException, asyncio.CancelledError):
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    except Exception:
+        shutil.rmtree(directory, ignore_errors=True)
+        logger.exception("Ошибка создания аудиофрагмента")
+        raise HTTPException(500, "Не удалось создать аудиофрагмент.")
 
-        logger.exception("Ошибка создания аудиофрагмента.")
 
-        raise HTTPException(
-            status_code=500,
-            detail="Не удалось создать аудиофрагмент."
-        )
-
-    return FileResponse(
-        path=preview_path,
-        media_type="audio/wav",
-        filename="preview.wav",
-        background=BackgroundTask(
-            preview_path.unlink,
-            missing_ok=True
-        )
-    )
 @app.post("/transcribe")
 async def transcribe_video(
+    request: Request,
     file: UploadFile = File(...),
     model_name: str = Form("small"),
     target_language: str = Form("original"),
@@ -679,84 +513,8 @@ async def transcribe_video(
             detail="Неподдерживаемый режим субтитров."
         )
 
-    try:
-        intervals_data = json.loads(intervals)
-    except json.JSONDecodeError:
-        raise HTTPException(
-            status_code=400,
-            detail="Некорректный формат временных интервалов."
-        )
+    intervals_data = read_intervals(intervals, subtitle_mode)
 
-    if not isinstance(intervals_data, list):
-        raise HTTPException(
-            status_code=400,
-            detail="Интервалы должны быть списком."
-        )
-
-    allowed_interval_languages = {
-        "original", "ru", "en", "de", "fr", "es", "zh"
-    }
-
-
-    if subtitle_mode == "multiple":
-        if not intervals_data:
-            raise HTTPException(
-                status_code=400,
-                detail="Необходимо указать хотя бы один интервал."
-            )
-
-        # Сначала проверяем и преобразуем каждый интервал
-        for interval in intervals_data:
-            if not isinstance(interval, dict):
-                raise HTTPException(
-                    status_code=400,
-                    detail="Некорректный формат интервала."
-                )
-
-            if not all(key in interval for key in ("start", "end", "language")):
-                raise HTTPException(
-                    status_code=400,
-                    detail="В интервале отсутствуют обязательные поля."
-                )
-
-            if interval["language"] not in allowed_interval_languages:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Неподдерживаемый язык интервала."
-                )
-
-            try:
-                interval["start"] = parse_timestamp(interval["start"])
-                interval["end"] = parse_timestamp(interval["end"])
-            except (ValueError, TypeError, KeyError):
-                raise HTTPException(
-                    status_code=400,
-                    detail="Некорректное время интервала. Используй HH:MM:SS."
-                )
-
-            if interval["start"] >= interval["end"]:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Начало интервала должно быть раньше его окончания."
-                )
-
-        # Затем проверяем интервалы на пересечения
-        for i in range(len(intervals_data)):
-            for j in range(i + 1, len(intervals_data)):
-                start1 = intervals_data[i]["start"]
-                end1 = intervals_data[i]["end"]
-
-                start2 = intervals_data[j]["start"]
-                end2 = intervals_data[j]["end"]
-
-                if start1 < end2 and start2 < end1:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=(
-                            "Вы указали одинаковые или пересекающиеся "
-                            "диапазоны времени. Измените интервалы."
-                        )
-                    )
     if target_language not in allowed_languages:
         raise HTTPException(
             status_code=400,
@@ -789,75 +547,15 @@ async def transcribe_video(
     temp_dir = Path(tempfile.mkdtemp())
     input_path = temp_dir / f"{request_id}{extension}"
 
-    generated_files = [
-        Path("output") / f"{request_id}_original_subtitled.mp4",
-        Path("output") / f"{request_id}_ru_subtitled.mp4",
-        Path("output") / f"{request_id}_en_subtitled.mp4",
-        Path("output") / f"{request_id}_de_subtitled.mp4",
-        Path("output") / f"{request_id}_fr_subtitled.mp4",
-        Path("output") / f"{request_id}_es_subtitled.mp4",
-        Path("output") / f"{request_id}_zh_subtitled.mp4",
-        Path("output") / f"{request_id}_{model_name}_{target_language}.srt",
-        Path("output") / (
-            f"{request_id}_{model_name}_{target_language}_censored.wav"
-        )
-    ]
-
     try:
-        logger.info(
-            "Получен файл: %s. ID запроса: %s",
-            filename,
-            request_id
+        await save_upload(request, file, input_path)
+        await run_job(
+            request, temp_dir, "transcribe", input_path,
+            video=extension in video_extensions, model_name=model_name,
+            target_language=target_language, censor_profanity=censor_profanity,
+            subtitle_mode=subtitle_mode, intervals=intervals_data
         )
-
-        with input_path.open("wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-
-        if input_path.stat().st_size == 0:
-            raise HTTPException(
-                status_code=400,
-                detail="Загруженный файл пуст."
-            )
-
-        logger.info("Начинаем обработку: %s", request_id)
-
-        output_audio = None
-
-        if extension in video_extensions:
-            output_video, output_srt = process_video(
-                str(input_path),
-                model_name=model_name,
-                target_language=target_language,
-                censor_profanity=censor_profanity,
-                subtitle_mode=subtitle_mode,
-                intervals=intervals_data
-            )
-        else:
-            output_srt, output_audio = process_audio(
-                str(input_path),
-                model_name=model_name,
-                target_language=target_language,
-                censor_profanity=censor_profanity,
-                subtitle_mode=subtitle_mode,
-                intervals=intervals_data
-            )
-            output_video = None
-
         zip_path = temp_dir / "subtitle_results.zip"
-
-        with zipfile.ZipFile(
-            zip_path,
-            "w",
-            compression=zipfile.ZIP_DEFLATED
-        ) as archive:
-
-            if output_video is not None:
-                archive.write(output_video, Path(output_video).name)
-
-            archive.write(output_srt, Path(output_srt).name)
-
-            if output_audio is not None:
-                archive.write(output_audio, Path(output_audio).name)
 
         logger.info("Обработка успешно завершена: %s", request_id)
 
@@ -872,7 +570,7 @@ async def transcribe_video(
             )
         )
 
-    except HTTPException:
+    except (HTTPException, asyncio.CancelledError):
         shutil.rmtree(temp_dir, ignore_errors=True)
         raise
 
@@ -890,7 +588,4 @@ async def transcribe_video(
         )
 
     finally:
-        for generated_file in generated_files:
-            generated_file.unlink(missing_ok=True)
-
         await file.close()

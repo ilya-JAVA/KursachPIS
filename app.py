@@ -8,7 +8,7 @@ from pathlib import Path
 import gradio as gr
 import requests
 
-from api import parse_timestamp
+from interval_validation import validate_intervals
 
 API_URL = "http://127.0.0.1:8000/transcribe"
 PREPARE_API_URL = "http://127.0.0.1:8000/prepare"
@@ -22,13 +22,63 @@ AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".flac", ".ogg"}
 ALLOWED_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 
 
+# Идентификатор относится только к текущей загрузке страницы.
+# При перезагрузке повторяем отправку на случай потери первого уведомления.
+PAGE_HEAD = r"""
+<script>
+(() => {
+    if (window.subtitlePage) return;
+    const url = "http://127.0.0.1:8000/cancel";
+    const key = "SubtitleGenerator.previousPage";
+    function cancel(id) {
+        const body = new URLSearchParams({page: id});
+        if (!navigator.sendBeacon?.(url, body)) {
+            fetch(url, {method: "POST", mode: "no-cors", keepalive: true, body})
+                .catch(() => {});
+        }
+    }
+    const id = crypto.randomUUID();
+    window.subtitlePage = id;
+    addEventListener("pagehide", () => cancel(id), {once:true});
+    addEventListener("pageshow", e => { if (e.persisted) location.reload(); });
+    try {
+        const previous = sessionStorage.getItem(key);
+        if (previous && performance.getEntriesByType("navigation")[0]?.type === "reload")
+            cancel(previous);
+        sessionStorage.setItem(key, id);
+    } catch {}
+})();
+</script>
+"""
+
+
+def bind_page(inputs):
+    # Gradio может передать в JS также текущие значения выходных компонентов.
+    return """(...args) => {
+        if (!window.subtitlePage) throw new Error("Обновите страницу приложения");
+        args[0] = window.subtitlePage;
+        return args.slice(0, %d);
+    }""" % len(inputs)
+
+
+def check_intervals(mode, intervals):
+    if mode == "single":
+        return []
+    try:
+        validate_intervals(intervals, mode)
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
+    return intervals
+
+
 def generate_subtitles(
     file_path,
     model_name,
     target_language,
     censor_profanity,
     subtitle_mode,
-    intervals
+    intervals,
+    page_id=""
 ):
     """Отправляет аудио или видео в FastAPI и получает результаты."""
 
@@ -48,35 +98,7 @@ def generate_subtitles(
             "Выберите аудио или видео."
         )
 
-    if subtitle_mode == "multiple":
-        parsed_intervals = []
-
-        for interval in intervals:
-            try:
-                start = parse_timestamp(interval["start"])
-                end = parse_timestamp(interval["end"])
-            except (ValueError, TypeError, KeyError):
-                raise gr.Error(
-                    "Некорректное время. Используйте формат HH:MM:SS."
-                )
-
-            if start >= end:
-                raise gr.Error(
-                    "Начало интервала должно быть раньше окончания."
-                )
-
-            parsed_intervals.append((start, end))
-
-        for i in range(len(parsed_intervals)):
-            for j in range(i + 1, len(parsed_intervals)):
-                start1, end1 = parsed_intervals[i]
-                start2, end2 = parsed_intervals[j]
-
-                if start1 < end2 and start2 < end1:
-                    raise gr.Error(
-                        "Вы указали одинаковые или пересекающиеся "
-                        "диапазоны времени. Измените интервалы."
-                    )
+    intervals = check_intervals(subtitle_mode, intervals)
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -87,6 +109,7 @@ def generate_subtitles(
         with input_file.open("rb") as uploaded_file:
             response = requests.post(
                 API_URL,
+                headers={"X-Subtitle-Page": page_id or ""},
                 files={
                     "file": (
                         input_file.name,
@@ -330,7 +353,8 @@ def prepare_for_editor(
     target_language,
     censor_profanity,
     subtitle_mode,
-    intervals
+    intervals,
+    page_id=""
 ):
     """Подготавливает субтитры для последующего редактирования."""
 
@@ -345,10 +369,13 @@ def prepare_for_editor(
     if input_file.suffix.lower() not in ALLOWED_EXTENSIONS:
         raise gr.Error("Неподдерживаемый формат файла.")
 
+    intervals = check_intervals(subtitle_mode, intervals)
+
     try:
         with input_file.open("rb") as uploaded_file:
             response = requests.post(
                 PREPARE_API_URL,
+                headers={"X-Subtitle-Page": page_id or ""},
                 files={
                     "file": (
                         input_file.name,
@@ -415,7 +442,7 @@ def prepare_for_editor(
         raise gr.Error(f"Некорректный ответ сервера: {error}")
 
 
-def export_edited_subtitles(session_id, media_type, dataframe):
+def export_edited_subtitles(page_id, session_id, media_type, dataframe):
     """Отправляет отредактированные субтитры на экспорт."""
 
     if not session_id:
@@ -469,6 +496,7 @@ def export_edited_subtitles(session_id, media_type, dataframe):
     try:
         response = requests.post(
             EXPORT_API_URL,
+            headers={"X-Subtitle-Page": page_id or ""},
             data={
                 "session_id": session_id,
                 "segments": json.dumps(segments, ensure_ascii=False)
@@ -627,7 +655,7 @@ def delete_selected_segment(row_index, dataframe):
         None
     )
 
-def play_selected_segment(session_id, row_index, dataframe):
+def play_selected_segment(page_id, session_id, row_index, dataframe):
     """Воспроизводит аудио выбранного сегмента."""
 
     if not session_id:
@@ -662,10 +690,11 @@ def play_selected_segment(session_id, row_index, dataframe):
     return preview_selected_segment(
         session_id,
         start,
-        end
+        end,
+        page_id
     )
 
-def preview_selected_segment(session_id, start, end):
+def preview_selected_segment(session_id, start, end, page_id):
     """Получает аудиофрагмент для прослушивания."""
 
     if not session_id:
@@ -681,6 +710,7 @@ def preview_selected_segment(session_id, start, end):
     try:
         response = requests.post(
             PREVIEW_API_URL,
+            headers={"X-Subtitle-Page": page_id or ""},
             data={
                 "session_id": session_id,
                 "start": start,
@@ -755,16 +785,20 @@ def remove_interval(intervals, index):
     return intervals
 
 
-def update_interval(start, end, language, intervals, index):
-    intervals = list(intervals)
+def rows_from_fields(*fields):
+    # Снимок значений в момент нажатия кнопки, без промежуточного .change().
+    if len(fields) % 3:
+        raise gr.Error("Обновите список интервалов.")
+    return [{"start": a, "end": b, "language": lang}
+            for a, b, lang in zip(fields[::3], fields[1::3], fields[2::3])]
 
-    intervals[index] = {
-        "start": start,
-        "end": end,
-        "language": language
-    }
 
-    return intervals
+def generate_from_fields(page, file, model, language, censor, mode, *fields):
+    return generate_subtitles(file, model, language, censor, mode, rows_from_fields(*fields), page)
+
+
+def prepare_from_fields(page, file, model, language, censor, mode, *fields):
+    return prepare_for_editor(file, model, language, censor, mode, rows_from_fields(*fields), page)
 
 
 def update_subtitle_mode(mode):
@@ -849,83 +883,44 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
         info="Заменять ненормативные слова на *** и звуковой сигнал"
     )
 
-    # Настройка языковых интервалов находится внизу интерфейса.
+    page_input = gr.Textbox(visible=False, value="")
     with gr.Column(visible=False) as intervals_container:
-
         gr.Markdown("### Настройка языковых интервалов")
-
-        add_interval_button = gr.Button("+ Добавить интервал")
-
 
         @gr.render(inputs=intervals_state)
         def render_intervals(intervals):
-
-            for index, interval in enumerate(intervals):
-
+            fields = []
+            remove_buttons = []
+            add = gr.Button("+ Добавить интервал")
+            for row in intervals:
                 with gr.Row():
+                    fields.extend([
+                        gr.Textbox(label="Начало", value=row["start"], interactive=True),
+                        gr.Textbox(label="Конец", value=row["end"], interactive=True),
+                        gr.Dropdown(choices=LANGUAGE_CHOICES, value=row["language"],
+                                    label="Язык", interactive=True)
+                    ])
+                    remove_buttons.append(gr.Button("Удалить", size="sm"))
 
-                    start_input = gr.Textbox(
-                        label="Начало",
-                        value=interval["start"],
-                        placeholder="00:00:00",
-                        interactive=True
-                    )
-
-                    end_input = gr.Textbox(
-                        label="Конец",
-                        value=interval["end"],
-                        placeholder="00:01:00",
-                        interactive=True
-                    )
-
-                    language_input_interval = gr.Dropdown(
-                        choices=LANGUAGE_CHOICES,
-                        value=interval["language"],
-                        label="Язык",
-                        interactive=True
-                    )
-
-                    remove_button = gr.Button(
-                        "Удалить",
-                        size="sm"
-                    )
-
-                for component in [
-                    start_input,
-                    end_input,
-                    language_input_interval
-                ]:
-                    component.change(
-                        fn=lambda start, end, language, current, i=index:
-                        update_interval(
-                            start,
-                            end,
-                            language,
-                            current,
-                            i
-                        ),
-                        inputs=[
-                            start_input,
-                            end_input,
-                            language_input_interval,
-                            intervals_state
-                        ],
-                        outputs=intervals_state
-                    )
-
-                remove_button.click(
-                    fn=lambda current, i=index:
-                    remove_interval(current, i),
-                    inputs=intervals_state,
-                    outputs=intervals_state
+            add.click(lambda *args: add_interval(rows_from_fields(*args)),
+                      inputs=fields, outputs=intervals_state)
+            for index, remove in enumerate(remove_buttons):
+                remove.click(
+                    lambda *args, i=index: remove_interval(rows_from_fields(*args), i),
+                    inputs=fields, outputs=intervals_state
                 )
 
-    # Обработчик добавления интервала регистрируется один раз.
-    add_interval_button.click(
-        fn=add_interval,
-        inputs=intervals_state,
-        outputs=intervals_state
-    )
+            inputs = [page_input, file_input, model_input, language_input,
+                      censor_input, subtitle_mode, *fields]
+            generate_button.click(
+                fn=generate_from_fields, inputs=inputs, js=bind_page(inputs),
+                outputs=[video_output, srt_output, status]
+            )
+            editor_prepare_button.click(
+                fn=prepare_from_fields, inputs=inputs, js=bind_page(inputs),
+                outputs=[editor_session_state, editor_media_type_state, editor_dataframe,
+                         status, selected_row_state, selected_segment_info, preview_audio]
+            )
 
     generate_button = gr.Button(
         "Создать субтитры",
@@ -1009,54 +1004,12 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
         ]
     )
 
-    # Запуск генерации субтитров.
-    generate_button.click(
-        fn=generate_subtitles,
-        inputs=[
-            file_input,
-            model_input,
-            language_input,
-            censor_input,
-            subtitle_mode,
-            intervals_state
-        ],
-        outputs=[
-            video_output,
-            srt_output,
-            status
-        ]
-    )
-
-    # Подготовка субтитров для редактора.
-    editor_prepare_button.click(
-        fn=prepare_for_editor,
-        inputs=[
-            file_input,
-            model_input,
-            language_input,
-            censor_input,
-            subtitle_mode,
-            intervals_state
-        ],
-        outputs=[
-            editor_session_state,
-            editor_media_type_state,
-            editor_dataframe,
-            status,
-            selected_row_state,
-            selected_segment_info,
-            preview_audio
-        ]
-    )
-
     # Экспорт отредактированных субтитров.
+    inputs = [page_input, editor_session_state, editor_media_type_state, editor_dataframe]
     editor_export_button.click(
         fn=export_edited_subtitles,
-        inputs=[
-            editor_session_state,
-            editor_media_type_state,
-            editor_dataframe
-        ],
+        inputs=inputs,
+        js=bind_page(inputs),
         outputs=[
             video_output,
             srt_output,
@@ -1073,13 +1026,11 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
         ]
     )
 
+    inputs = [page_input, editor_session_state, selected_row_state, editor_dataframe]
     preview_button.click(
         fn=play_selected_segment,
-        inputs=[
-            editor_session_state,
-            selected_row_state,
-            editor_dataframe
-        ],
+        inputs=inputs,
+        js=bind_page(inputs),
         outputs=[preview_audio]
     )
 
@@ -1099,6 +1050,7 @@ with gr.Blocks(title="SubtitleGenerator") as demo:
 
 if __name__ == "__main__":
     demo.launch(
+        head=PAGE_HEAD,
         server_name="127.0.0.1",
         server_port=7860
     )
